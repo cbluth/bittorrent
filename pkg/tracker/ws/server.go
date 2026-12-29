@@ -58,6 +58,7 @@ type Peer struct {
 	InfoHashes []string
 	IP         string
 	Left       int64
+	seeder     bool
 	Uploaded   int64
 	Downloaded int64
 	LastSeen   time.Time
@@ -245,16 +246,9 @@ func (t *Tracker) distributeOffers(from *Peer, req *AnnounceRequest, swarm *Swar
 
 	// Snapshot target peers under read lock — release before network I/O.
 	swarm.mu.RLock()
-	targets := make([]*Peer, 0, n)
-	for peerID, p := range swarm.Peers {
-		if len(targets) >= n {
-			break
-		}
-		if peerID == hex.EncodeToString([]byte(req.PeerID)) {
-			continue
-		}
-		targets = append(targets, p)
-	}
+	sender := swarm.Peers[hex.EncodeToString([]byte(req.PeerID))]
+	senderSeeder := sender != nil && sender.seeder
+	targets := selectOfferTargets(swarm.Peers, hex.EncodeToString([]byte(req.PeerID)), senderSeeder, n)
 	swarm.mu.RUnlock()
 
 	for i, target := range targets {
@@ -369,11 +363,14 @@ func (t *Tracker) addPeer(swarm *Swarm, peer *Peer, req *AnnounceRequest, onlyIf
 	if present && onlyIfAbsent {
 		return
 	}
+	nowSeeder := isSeeder(req.Left, req.Event)
 	if present {
-		wasSeeder := existing.Left == 0
-		isSeeder := req.Left == 0
-		if wasSeeder != isSeeder {
-			if isSeeder {
+		wasSeeder := existing.seeder
+		if req.Event == "paused" && wasSeeder {
+			nowSeeder = true
+		}
+		if wasSeeder != nowSeeder {
+			if nowSeeder {
 				swarm.Seeders++
 				swarm.Leechers--
 				swarm.Completed++
@@ -382,7 +379,7 @@ func (t *Tracker) addPeer(swarm *Swarm, peer *Peer, req *AnnounceRequest, onlyIf
 				swarm.Leechers++
 			}
 		}
-	} else if req.Left == 0 {
+	} else if nowSeeder {
 		swarm.Seeders++
 	} else {
 		swarm.Leechers++
@@ -396,6 +393,7 @@ func (t *Tracker) addPeer(swarm *Swarm, peer *Peer, req *AnnounceRequest, onlyIf
 		cancel:     peer.cancel,
 		IP:         peer.IP,
 		Left:       req.Left,
+		seeder:     nowSeeder,
 		Uploaded:   req.Uploaded,
 		Downloaded: req.Downloaded,
 		LastSeen:   time.Now(),
@@ -409,7 +407,7 @@ func (t *Tracker) removePeer(swarm *Swarm, peer *Peer, peerID string) {
 	swarm.mu.Lock()
 	defer swarm.mu.Unlock()
 	if p, ok := swarm.Peers[peerID]; ok && p.owner == peer {
-		if p.Left == 0 {
+		if p.seeder {
 			swarm.Seeders--
 		} else {
 			swarm.Leechers--
@@ -478,7 +476,7 @@ func (t *Tracker) evictStale() {
 			stale := peer.LastSeen.Before(threshold)
 			peer.mu.Unlock()
 			if stale {
-				if peer.Left == 0 {
+				if peer.seeder {
 					swarm.Seeders--
 				} else {
 					swarm.Leechers--
@@ -513,6 +511,25 @@ func (t *Tracker) GetStats() map[string]any {
 		"seeders":  seeders,
 		"leechers": leechers,
 	}
+}
+
+func isSeeder(left int64, event string) bool {
+	return event != "paused" && (left == 0 || event == "completed")
+}
+
+// selectOfferTargets returns distinct eligible offer recipients, excluding the sender.
+func selectOfferTargets(peers map[string]*Peer, senderPeerID string, senderSeeder bool, max int) []*Peer {
+	targets := make([]*Peer, 0, max)
+	for peerID, peer := range peers {
+		if len(targets) >= max {
+			break
+		}
+		if peerID == senderPeerID || (senderSeeder && peer.seeder) {
+			continue
+		}
+		targets = append(targets, peer)
+	}
+	return targets
 }
 
 // shortID returns the first 8 characters of an ID string, safe for empty strings.
